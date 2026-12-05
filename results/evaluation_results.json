@@ -1,0 +1,57 @@
+{
+  "environment": {
+    "device": "cuda",
+    "precision": "FP32",
+    "gpu_name": "NVIDIA GeForce RTX 3050 Ti Laptop GPU",
+    "torch_version": "2.2.0+cu121",
+    "ultralytics_version": "8.3.85",
+    "opencv_version": "4.11.0"
+  },
+  "video": {
+    "source": "objdetection.mp4",
+    "resolution": "480x848",
+    "source_fps": 30.01,
+    "frames_processed": 117,
+    "motion_active_frames": 76
+  },
+  "performance_steady_state": {
+    "mean_inference_ms": 40.48,
+    "median_inference_ms": 40.39,
+    "p95_inference_ms": 42.39,
+    "mean_pipeline_ms": 45.81,
+    "median_pipeline_ms": 45.58,
+    "p95_pipeline_ms": 48.46,
+    "effective_fps": 21.83
+  },
+  "detection_filtering": {
+    "total_raw_detections": 231,
+    "total_tracked_detections": 70,
+    "static_suppression_pct": 69.7
+  },
+  "per_class": {
+    "cell phone": {
+      "raw_detections": 10,
+      "tracked_detections": 1,
+      "mean_tracked_conf": 0.4194
+    },
+    "laptop": {
+      "raw_detections": 16,
+      "tracked_detections": 5,
+      "mean_tracked_conf": 0.795
+    },
+    "person": {
+      "raw_detections": 99,
+      "tracked_detections": 30,
+      "mean_tracked_conf": 0.689
+    },
+    "tvmonitor": {
+      "raw_detections": 106,
+      "tracked_detections": 34,
+      "mean_tracked_conf": 0.8458
+    }
+  },
+  "artifacts": {
+    "demo_video": "assets/demo_output.mp4",
+    "demo_gif": "assets/demo.gif"
+  }
+}

@@ -1,141 +1,229 @@
+"""CLI entrypoint for YOLOv8x motion-filtered object detection and tracking."""
+
+import argparse
+from typing import Dict, List, Optional, Sequence, Union
+
 import cv2
-from ultralytics import YOLO
 import torch
-import numpy as np
+from ultralytics import YOLO
 
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-print(f"Using device: {device}")
-torch.backends.cudnn.benchmark = True
-torch.backends.cuda.matmul.allow_tf32 = True
-torch.backends.cudnn.allow_tf32 = True
+from motion_detector import (
+    COCO_CLASS_NAMES,
+    Detection,
+    MotionDetectorConfig,
+    MotionObjectTracker,
+)
 
-model = YOLO("yolov8x.pt")
-model.to(device)
 
-cap = cv2.VideoCapture(0)
-frame_width = int(cap.get(3))
-frame_height = int(cap.get(4))
-out = cv2.VideoWriter('output.avi', cv2.VideoWriter_fourcc('M', 'J', 'P', 'G'), 30, (frame_width, frame_height))
+def configure_device(requested: str = "auto") -> torch.device:
+    """Select CUDA if available (unless overridden) and enable TF32/cuDNN optimizations."""
+    if requested == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(requested)
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    return device
 
-classNames = ["person", "bicycle", "car", "motorbike", "aeroplane", "bus", "train", "truck", "boat",
-              "traffic light", "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat",
-              "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella",
-              "handbag", "tie", "suitcase", "frisbee", "skis", "snowboard", "sports ball", "kite", "baseball bat",
-              "baseball glove", "skateboard", "surfboard", "tennis racket", "bottle", "wine glass", "cup",
-              "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange", "broccoli",
-              "carrot", "hot dog", "pizza", "donut", "cake", "chair", "sofa", "pottedplant", "bed",
-              "diningtable", "toilet", "tvmonitor", "laptop", "mouse", "remote", "keyboard", "cell phone",
-              "microwave", "oven", "toaster", "sink", "refrigerator", "book", "clock", "vase", "scissors",
-              "teddy bear", "hair drier", "toothbrush"]
-prev_frame = None
-motion_threshold = 25
-min_motion_area = 400
-tracked_objects = {}  
-while cap.isOpened():
-    success, img = cap.read()
-    if not success:
-        break
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    gray = cv2.GaussianBlur(gray, (21, 21), 0)
-    if prev_frame is None:
-        prev_frame = gray
-        continue
-    frame_diff = cv2.absdiff(prev_frame, gray)
-    thresh = cv2.threshold(frame_diff, motion_threshold, 255, cv2.THRESH_BINARY)[1]
-    thresh = cv2.dilate(thresh, None, iterations=2)
-    contours, _ = cv2.findContours(thresh.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    motion_mask = np.zeros_like(thresh)
-    motion_detected = False
-    for contour in contours:
-        if cv2.contourArea(contour) > min_motion_area:
-            motion_detected = True
-            cv2.drawContours(motion_mask, [contour], 0, 255, -1)
-    
-    current_frame_objects = {}
-    results = model(
-        img,
-        stream=True,
-        conf=0.35,
-        iou=0.45,
-        agnostic_nms=True,
-        max_det=100,
-        device=device
+
+def parse_source(source: str) -> Union[int, str]:
+    """Parse --source as an integer camera index if numeric, otherwise as a file/stream path."""
+    return int(source) if source.isdigit() else source
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    """Parse command-line arguments."""
+    parser = argparse.ArgumentParser(
+        description="Real-time motion-filtered object detection and tracking with YOLOv8x."
     )
+    parser.add_argument(
+        "--source",
+        default="0",
+        help="Video source: webcam index (e.g. 0) or path to video file (default: 0).",
+    )
+    parser.add_argument(
+        "--output",
+        default="output.avi",
+        help="Path to save the annotated output video (default: output.avi).",
+    )
+    parser.add_argument(
+        "--model",
+        default="yolov8x.pt",
+        help="Path or name of the YOLOv8 weights file (default: yolov8x.pt).",
+    )
+    parser.add_argument("--conf", type=float, default=0.35, help="YOLO confidence threshold.")
+    parser.add_argument("--iou", type=float, default=0.45, help="YOLO NMS IoU threshold.")
+    parser.add_argument(
+        "--motion-threshold",
+        type=int,
+        default=25,
+        help="Pixel intensity delta threshold for frame differencing.",
+    )
+    parser.add_argument(
+        "--min-motion-area",
+        type=float,
+        default=400.0,
+        help="Minimum contour area in pixels to qualify as motion.",
+    )
+    parser.add_argument(
+        "--roi-motion-ratio",
+        type=float,
+        default=0.10,
+        help="Minimum fraction of motion pixels inside a bounding box to track it.",
+    )
+    parser.add_argument(
+        "--match-distance",
+        type=float,
+        default=50.0,
+        help="Maximum centroid distance in pixels for frame-to-frame track association.",
+    )
+    parser.add_argument(
+        "--device",
+        default="auto",
+        choices=["auto", "cuda", "cpu"],
+        help="Inference device (default: auto).",
+    )
+    parser.add_argument(
+        "--half",
+        action="store_true",
+        help="Use FP16 half-precision inference on CUDA to reduce VRAM usage.",
+    )
+    parser.add_argument(
+        "--no-display",
+        action="store_true",
+        help="Run headless without opening OpenCV GUI windows.",
+    )
+    parser.add_argument(
+        "--max-frames",
+        type=int,
+        default=None,
+        help="Optional maximum number of frames to process.",
+    )
+    return parser.parse_args(argv)
 
+
+def extract_detections(results, class_names: Sequence[str] = COCO_CLASS_NAMES) -> List[Detection]:
+    """Convert Ultralytics YOLO results into Detection objects."""
+    detections: List[Detection] = []
     for r in results:
-        boxes = r.boxes
-        for box in boxes:
+        for box in r.boxes:
             x1, y1, x2, y2 = map(int, box.xyxy[0])
             conf = float(box.conf[0])
-            cls = int(box.cls[0])
-            cls_name = classNames[cls]
-            
-            obj_center_x = (x1 + x2) // 2
-            obj_center_y = (y1 + y2) // 2
-            obj_id = f"{cls_name}_{obj_center_x}_{obj_center_y}"
-            
-            if motion_detected:
-                object_roi = motion_mask[y1:y2, x1:x2]
-                if object_roi.size > 0 and np.count_nonzero(object_roi) > (object_roi.size * 0.1):
-                    tracked_objects[obj_id] = {
-                        "class": cls_name,
-                        "conf": conf,
-                        "bbox": (x1, y1, x2, y2),
-                        "center": (obj_center_x, obj_center_y)
-                    }
-            
-            current_frame_objects[obj_id] = {
-                "class": cls_name,
-                "conf": conf,
-                "bbox": (x1, y1, x2, y2),
-                "center": (obj_center_x, obj_center_y)
-            }
-    
-    obj_ids_to_remove = []
-    for obj_id in tracked_objects:
-        cls_name = tracked_objects[obj_id]["class"]
-        old_center = tracked_objects[obj_id]["center"]   
-        best_match = None
-        min_distance = float('inf')
-        
-        for curr_id, curr_obj in current_frame_objects.items():
-            if curr_obj["class"] == cls_name:
-                curr_center = curr_obj["center"]
-                distance = ((curr_center[0] - old_center[0]) ** 2 + 
-                           (curr_center[1] - old_center[1]) ** 2) ** 0.5
-                if distance < 50 and distance < min_distance:  
-                    min_distance = distance
-                    best_match = curr_id
-        
-        if best_match:
-            tracked_objects[obj_id] = current_frame_objects[best_match]
-        else:
-            obj_ids_to_remove.append(obj_id)
-    for obj_id in obj_ids_to_remove:
-        del tracked_objects[obj_id]
-    for obj_id, obj_info in tracked_objects.items():
-        x1, y1, x2, y2 = obj_info["bbox"]
-        conf = obj_info["conf"]
-        cls_name = obj_info["class"]
-        color = (0, int(255 * conf), int(255 * (1 - conf)))
-        label = f"{cls_name} {conf:.2f}"
-        cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
-        label_size, _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)
-        cv2.rectangle(img, (x1, y1 - label_size[1] - 10), (x1 + label_size[0], y1), color, -1)
-        cv2.putText(img, label, (x1, y1 - 5), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-    motion_display = cv2.cvtColor(motion_mask, cv2.COLOR_GRAY2BGR)
-    motion_display = cv2.addWeighted(img, 0.8, motion_display, 0.2, 0)
-    prev_frame = gray
-    out.write(img)
-    cv2.imshow("YOLOv8x Moving Object Detection", img)
-    cv2.imshow("Motion Detection", motion_display)
-    key = cv2.waitKey(1) & 0xFF
-    if key == ord('q'):
-        break
-    elif key == ord('r'): 
-        tracked_objects.clear()
-        print("Tracked objects reset")
-cap.release()
-out.release()
-cv2.destroyAllWindows()
+            cls_id = int(box.cls[0])
+            cls_name = class_names[cls_id] if cls_id < len(class_names) else str(cls_id)
+            detections.append(
+                Detection(
+                    x1=x1,
+                    y1=y1,
+                    x2=x2,
+                    y2=y2,
+                    conf=conf,
+                    cls_id=cls_id,
+                    cls_name=cls_name,
+                )
+            )
+    return detections
+
+
+def run_detection(args: argparse.Namespace) -> Dict[str, Union[int, float, str]]:
+    """Run the motion-filtered YOLOv8x detection loop on the configured video source."""
+    device = configure_device(getattr(args, "device", "auto"))
+    use_half = bool(getattr(args, "half", False) and device.type == "cuda")
+    print(f"Using device: {device} (half={use_half})")
+
+    model = YOLO(args.model)
+    model.to(device)
+
+    source = parse_source(args.source)
+    cap = cv2.VideoCapture(source)
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open video source: {args.source}")
+
+    frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    if fps <= 0:
+        fps = 30.0
+
+    fourcc = (
+        cv2.VideoWriter_fourcc(*"mp4v")
+        if str(args.output).lower().endswith(".mp4")
+        else cv2.VideoWriter_fourcc("M", "J", "P", "G")
+    )
+    out = cv2.VideoWriter(args.output, fourcc, fps, (frame_width, frame_height))
+
+    config = MotionDetectorConfig(
+        motion_threshold=args.motion_threshold,
+        min_motion_area=args.min_motion_area,
+        roi_motion_ratio=args.roi_motion_ratio,
+        match_distance=args.match_distance,
+        conf=args.conf,
+        iou=args.iou,
+    )
+    tracker = MotionObjectTracker(config=config)
+
+    frames_processed = 0
+    total_raw_detections = 0
+    total_tracked_detections = 0
+
+    try:
+        while cap.isOpened():
+            if args.max_frames is not None and frames_processed >= args.max_frames:
+                break
+            success, img = cap.read()
+            if not success:
+                break
+
+            results = model(
+                img,
+                stream=True,
+                conf=config.conf,
+                iou=config.iou,
+                agnostic_nms=True,
+                max_det=config.max_det,
+                device=device,
+                half=use_half,
+                verbose=False,
+            )
+            detections = extract_detections(results)
+            frame_result = tracker.update(img, detections)
+
+            frames_processed += 1
+            total_raw_detections += frame_result.raw_detections
+            total_tracked_detections += frame_result.tracked_count
+
+            out.write(frame_result.annotated_frame)
+
+            if not args.no_display:
+                cv2.imshow("YOLOv8x Moving Object Detection", frame_result.annotated_frame)
+                cv2.imshow("Motion Detection", frame_result.motion_display)
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord("q"):
+                    break
+                elif key == ord("r"):
+                    tracker.reset()
+                    print("Tracked objects reset")
+    finally:
+        cap.release()
+        out.release()
+        if not args.no_display:
+            cv2.destroyAllWindows()
+
+    return {
+        "device": str(device),
+        "frames_processed": frames_processed,
+        "total_raw_detections": total_raw_detections,
+        "total_tracked_detections": total_tracked_detections,
+        "output": args.output,
+    }
+
+
+def main() -> None:
+    args = parse_args()
+    summary = run_detection(args)
+    print(f"Finished: {summary}")
+
+
+if __name__ == "__main__":
+    main()
